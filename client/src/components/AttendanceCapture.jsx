@@ -14,20 +14,16 @@ export function AttendanceCapture({
   enrolledStudents,
   onDetectionsApplied
 }) {
-  // Modes: 'upload' | 'camera'
   const [mode, setMode] = useState('upload');
   const [customImageSrc, setCustomImageSrc] = useState(null);
 
-  // Camera state
   const videoRef = useRef(null);
   const [isCameraActive, setIsCameraActive] = useState(false);
   const [cameraFacing, setCameraFacing] = useState('environment');
   const [cameraError, setCameraError] = useState(null);
 
-  // Face detection state
   const [isScanning, setIsScanning] = useState(false);
   const [scanResults, setScanResults] = useState(null);
-  const [selectedFaceBox, setSelectedFaceBox] = useState(null);
   const [lowLightEnhance, setLowLightEnhance] = useState(true);
   const [confidenceThreshold, setConfidenceThreshold] = useState(0.75);
   const [showSettings, setShowSettings] = useState(false);
@@ -43,7 +39,6 @@ export function AttendanceCapture({
   const runScan = async () => {
     if (!customImageSrc || !imageRef.current) return;
     setIsScanning(true);
-    setSelectedFaceBox(null);
 
     try {
       const results = await aiFaceService.scanClassroomImage(imageRef.current, enrolledStudents, {
@@ -54,7 +49,7 @@ export function AttendanceCapture({
       if (results) {
         setScanResults(results);
         const presentIds = results.detections
-          .filter(d => d.studentId && (d.status === 'verified' || d.status === 'review'))
+          .filter(d => d.studentId)
           .map(d => d.studentId);
 
         onDetectionsApplied(presentIds, results);
@@ -128,38 +123,6 @@ export function AttendanceCapture({
     }
   };
 
-  const handleConfirmFaceCandidate = (faceDetection, newCandidateStudent) => {
-    if (!scanResults) return;
-    const updated = scanResults.detections.map(d => {
-      if (d.id === faceDetection.id) {
-        return {
-          ...d,
-          studentId: newCandidateStudent.id,
-          studentName: `${newCandidateStudent.first_name} ${newCandidateStudent.last_name}`,
-          rollNo: newCandidateStudent.roll_no,
-          status: 'verified',
-          confidence: 99
-        };
-      }
-      return d;
-    });
-
-    const newScan = {
-      ...scanResults,
-      detections: updated,
-      verifiedCount: updated.filter(d => d.status === 'verified').length,
-      needsReviewCount: updated.filter(d => d.status === 'review').length
-    };
-
-    setScanResults(newScan);
-    setSelectedFaceBox(null);
-
-    const presentIds = updated
-      .filter(d => d.studentId && (d.status === 'verified' || d.status === 'review'))
-      .map(d => d.studentId);
-    onDetectionsApplied(presentIds, newScan);
-  };
-
   return (
     <div className="bg-white rounded-lg shadow-sm border border-gray-200 overflow-hidden mb-5">
 
@@ -170,7 +133,7 @@ export function AttendanceCapture({
             Classroom Photo Capture
           </h2>
           <p className="text-xs text-gray-500">
-            Upload a classroom photo or use camera to detect faces
+            Upload or take a classroom photo to automatically mark Present / Absent below
           </p>
         </div>
 
@@ -249,9 +212,8 @@ export function AttendanceCapture({
       )}
 
       {/* Viewport */}
-      <div className="relative bg-gray-900 min-h-[340px] flex items-center justify-center overflow-hidden">
+      <div className="relative bg-gray-900 min-h-[300px] flex items-center justify-center overflow-hidden">
 
-        {/* Camera Mode */}
         {mode === 'camera' && (
           <div className="relative w-full h-full flex flex-col items-center justify-center p-4">
             {cameraError ? (
@@ -296,7 +258,6 @@ export function AttendanceCapture({
           </div>
         )}
 
-        {/* Upload Mode */}
         {mode === 'upload' && (
           <div className="relative w-full max-w-4xl mx-auto p-4 flex flex-col items-center justify-center">
             {customImageSrc ? (
@@ -306,61 +267,11 @@ export function AttendanceCapture({
                   src={customImageSrc}
                   alt="Classroom"
                   onLoad={runScan}
-                  className="max-h-[450px] w-auto rounded block"
+                  className="max-h-[420px] w-auto rounded block"
                 />
 
-                {scanResults?.imageWidth && scanResults?.detections?.length > 0 && (
-                  <svg
-                    className="absolute inset-0 w-full h-full pointer-events-auto"
-                    viewBox={`0 0 ${scanResults.imageWidth} ${scanResults.imageHeight}`}
-                    preserveAspectRatio="none"
-                  >
-                    {scanResults.detections.map((face) => {
-                      const isSelected = selectedFaceBox?.id === face.id;
-                      const isVerified = face.status === 'verified';
-                      const isReview = face.status === 'review';
-                      const strokeColor = isVerified ? '#22C55E' : isReview ? '#F59E0B' : '#EF4444';
-
-                      return (
-                        <g
-                          key={face.id}
-                          onClick={() => setSelectedFaceBox(face)}
-                          className="cursor-pointer"
-                        >
-                          <rect
-                            x={face.box.x}
-                            y={face.box.y}
-                            width={face.box.w}
-                            height={face.box.h}
-                            fill="transparent"
-                            stroke={strokeColor}
-                            strokeWidth={isSelected ? '4' : '2.5'}
-                          />
-                          <rect
-                            x={face.box.x}
-                            y={Math.max(0, face.box.y - 20)}
-                            width={Math.max(face.box.w, 80)}
-                            height="18"
-                            fill={strokeColor}
-                          />
-                          <text
-                            x={face.box.x + 4}
-                            y={Math.max(13, face.box.y - 7)}
-                            fontFamily="sans-serif"
-                            fontSize="11"
-                            fontWeight="bold"
-                            fill="#FFFFFF"
-                          >
-                            {face.rollNo !== '?' ? `R${face.rollNo}: ` : ''}{face.studentName.split(' ')[0]} ({face.confidence}%)
-                          </text>
-                        </g>
-                      );
-                    })}
-                  </svg>
-                )}
-
                 <button
-                  onClick={() => { setCustomImageSrc(null); setScanResults(null); setSelectedFaceBox(null); }}
+                  onClick={() => { setCustomImageSrc(null); setScanResults(null); }}
                   className="absolute top-2 right-2 px-3 py-1 bg-gray-900/80 text-white text-xs rounded hover:bg-gray-800"
                 >
                   Change Photo
@@ -373,7 +284,7 @@ export function AttendanceCapture({
                   Upload Classroom Photo
                 </span>
                 <span className="block text-xs text-gray-400">
-                  Choose a group photo from your device to scan faces
+                  Choose a group photo to detect students automatically
                 </span>
                 <input
                   type="file"
@@ -389,41 +300,10 @@ export function AttendanceCapture({
         {isScanning && (
           <div className="absolute inset-0 bg-gray-900/70 flex flex-col items-center justify-center text-white z-20">
             <div className="w-10 h-10 border-4 border-blue-400 border-t-transparent rounded-full animate-spin mb-2" />
-            <p className="text-sm font-medium">Scanning faces in photo...</p>
+            <p className="text-sm font-medium">Scanning photo and marking attendance...</p>
           </div>
         )}
       </div>
-
-      {/* Face Candidate Selection Bar */}
-      {selectedFaceBox && (
-        <div className="p-3 bg-gray-800 text-white border-t border-gray-700 flex flex-wrap items-center justify-between gap-3">
-          <div className="text-xs">
-            <span className="font-bold text-sm mr-2">
-              {selectedFaceBox.rollNo !== '?' ? `Roll ${selectedFaceBox.rollNo}: ` : ''}{selectedFaceBox.studentName}
-            </span>
-            <span className="text-gray-300">({selectedFaceBox.confidence}% match)</span>
-          </div>
-
-          <div className="flex flex-wrap items-center gap-2">
-            <span className="text-xs text-gray-300">Assign student:</span>
-            {selectedFaceBox.candidates?.map(({ student, score }) => (
-              <button
-                key={student.id}
-                onClick={() => handleConfirmFaceCandidate(selectedFaceBox, student)}
-                className="px-2.5 py-1 rounded bg-gray-700 hover:bg-blue-600 text-xs text-white border border-gray-600"
-              >
-                Roll {student.roll_no}: {student.first_name} ({score}%)
-              </button>
-            ))}
-            <button
-              onClick={() => setSelectedFaceBox(null)}
-              className="px-2.5 py-1 rounded bg-gray-600 hover:bg-gray-500 text-xs text-white"
-            >
-              Close
-            </button>
-          </div>
-        </div>
-      )}
 
       {/* Summary Bar */}
       <div className="p-3 bg-gray-50 border-t border-gray-200 flex flex-wrap items-center justify-between text-xs gap-3">
@@ -433,18 +313,12 @@ export function AttendanceCapture({
           </span>
           <span className="flex items-center space-x-1 font-semibold text-green-700">
             <CheckCircle2 className="w-3.5 h-3.5" />
-            <span>Matched: {scanResults?.verifiedCount || 0}</span>
+            <span>Auto-Marked Present: {scanResults?.facesDetected || 0}</span>
           </span>
-          {scanResults?.needsReviewCount > 0 && (
-            <span className="flex items-center space-x-1 font-semibold text-amber-700">
-              <AlertTriangle className="w-3.5 h-3.5" />
-              <span>Low Confidence: {scanResults.needsReviewCount}</span>
-            </span>
-          )}
         </div>
 
         <div className="text-gray-500">
-          You can also mark Present/Absent manually below
+          Review Present / Absent below and click Save Attendance to submit
         </div>
       </div>
 

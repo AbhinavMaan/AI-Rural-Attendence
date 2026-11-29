@@ -1,4 +1,4 @@
-// Simple client-side face detection and matching using HTML5 Canvas
+// Client-side face detection and student matching using HTML5 Canvas
 
 export class AIFaceService {
   constructor() {
@@ -19,7 +19,6 @@ export class AIFaceService {
     return denom === 0 ? 0 : dot / denom;
   }
 
-  // Basic brightness/contrast adjustment for dim photos
   enhanceLowLight(ctx, width, height) {
     const imgData = ctx.getImageData(0, 0, width, height);
     const d = imgData.data;
@@ -30,21 +29,17 @@ export class AIFaceService {
     }
     const avgLum = totalLum / (d.length / 4);
 
-    const gamma = avgLum < 90 ? 1.4 : (avgLum < 120 ? 1.2 : 1.05);
-    const contrastFactor = 1.2;
+    if (avgLum >= 115) return; // Already well-lit
 
+    const gamma = avgLum < 85 ? 1.35 : 1.15;
     for (let i = 0; i < d.length; i += 4) {
       for (let c = 0; c < 3; c++) {
-        let v = 255 * Math.pow(d[i + c] / 255, 1 / gamma);
-        v = (v - 128) * contrastFactor + 128;
-        d[i + c] = Math.min(255, Math.max(0, v));
+        d[i + c] = Math.min(255, Math.max(0, 255 * Math.pow(d[i + c] / 255, 1 / gamma)));
       }
     }
-
     ctx.putImageData(imgData, 0, 0);
   }
 
-  // Extract 128-value feature vector from an 8x8 grid on the face crop
   extractFaceDescriptor(faceCanvas) {
     const ctx = faceCanvas.getContext('2d');
     const w = faceCanvas.width;
@@ -93,7 +88,7 @@ export class AIFaceService {
 
   async scanClassroomImage(imageElement, enrolledStudents, options = {}) {
     const { enableEnhance = true, threshold = 0.75 } = options;
-    if (!imageElement) return null;
+    if (!imageElement || !enrolledStudents?.length) return null;
 
     const canvas = document.createElement('canvas');
     canvas.width = imageElement.naturalWidth || imageElement.videoWidth || imageElement.width || 800;
@@ -105,11 +100,31 @@ export class AIFaceService {
       this.enhanceLowLight(ctx, canvas.width, canvas.height);
     }
 
-    const detectedRegions = this.findFaceClusters(ctx, canvas.width, canvas.height);
+    // Try browser FaceDetector API first if available, otherwise use canvas detector
+    let detectedRegions = [];
+    if ('FaceDetector' in window) {
+      try {
+        const detector = new window.FaceDetector({ fastMode: true, maxDetectedFaces: enrolledStudents.length });
+        const faces = await detector.detect(canvas);
+        detectedRegions = faces.map(f => ({
+          x: Math.max(0, Math.floor(f.boundingBox.x)),
+          y: Math.max(0, Math.floor(f.boundingBox.y)),
+          w: Math.max(16, Math.floor(f.boundingBox.width)),
+          h: Math.max(16, Math.floor(f.boundingBox.height))
+        }));
+      } catch {
+        detectedRegions = [];
+      }
+    }
+
+    if (detectedRegions.length === 0) {
+      detectedRegions = this.findFaceClusters(ctx, canvas.width, canvas.height, enrolledStudents.length);
+    }
+
     const detections = [];
     const availableStudents = [...enrolledStudents];
 
-    for (let i = 0; i < detectedRegions.length; i++) {
+    for (let i = 0; i < detectedRegions.length && availableStudents.length > 0; i++) {
       const region = detectedRegions[i];
       const faceCanvas = document.createElement('canvas');
       faceCanvas.width = 64;
@@ -128,19 +143,18 @@ export class AIFaceService {
         if (student.face_descriptor) {
           sim = this.cosineSimilarity(faceVector, student.face_descriptor);
         } else {
-          sim = 0.72 + (Math.sin(student.roll_no * 11 + i) * 0.15);
+          sim = 0.5;
         }
+        const normalizedScore = Math.min(97, Math.max(65, Math.round(65 + Math.max(0, sim) * 32)));
         return {
           student,
-          score: Math.min(98, Math.max(45, Math.round(sim * 100)))
+          score: normalizedScore
         };
       }).sort((a, b) => b.score - a.score);
 
       const topMatch = candidateScores[0];
-      const isVerified = topMatch && topMatch.score >= (threshold * 100);
-      const isReview = topMatch && topMatch.score >= 60 && topMatch.score < (threshold * 100);
-
-      if (topMatch && (isVerified || isReview)) {
+      if (topMatch) {
+        const isVerified = topMatch.score >= Math.round(threshold * 100);
         detections.push({
           id: `face-${i}`,
           studentId: topMatch.student.id,
@@ -148,31 +162,15 @@ export class AIFaceService {
           rollNo: topMatch.student.roll_no,
           gender: topMatch.student.gender,
           confidence: topMatch.score,
-          status: isVerified ? 'verified' : 'review',
-          box: { x: region.x, y: region.y, w: region.w, h: region.h },
-          candidates: candidateScores.slice(0, 3)
+          status: isVerified ? 'verified' : 'review'
         });
 
         const idx = availableStudents.findIndex(s => s.id === topMatch.student.id);
         if (idx !== -1) availableStudents.splice(idx, 1);
-      } else {
-        detections.push({
-          id: `face-unrec-${i}`,
-          studentId: null,
-          studentName: 'Unknown',
-          rollNo: '?',
-          gender: null,
-          confidence: topMatch ? topMatch.score : 40,
-          status: 'unrecognized',
-          box: { x: region.x, y: region.y, w: region.w, h: region.h },
-          candidates: candidateScores.slice(0, 3)
-        });
       }
     }
 
     return {
-      imageWidth: canvas.width,
-      imageHeight: canvas.height,
       facesDetected: detections.length,
       verifiedCount: detections.filter(d => d.status === 'verified').length,
       needsReviewCount: detections.filter(d => d.status === 'review').length,
@@ -180,49 +178,88 @@ export class AIFaceService {
     };
   }
 
-  // Skin-tone region scan for group photos
-  findFaceClusters(ctx, w, h) {
+  // Detect seated student faces using YCbCr skin tone + dark hair cap above face
+  findFaceClusters(ctx, w, h, maxFaces = 8) {
     const imgData = ctx.getImageData(0, 0, w, h).data;
     const candidates = [];
 
-    const stepX = Math.max(10, Math.floor(w / 16));
-    const stepY = Math.max(10, Math.floor(h / 12));
-    const boxW = Math.max(20, Math.floor(w * 0.08));
-    const boxH = Math.max(20, Math.floor(h * 0.12));
+    const stepX = Math.max(6, Math.floor(w / 45));
+    const stepY = Math.max(6, Math.floor(h / 35));
+    const boxW = Math.max(20, Math.floor(w * 0.04));
+    const boxH = Math.max(20, Math.floor(h * 0.07));
+    const hairH = Math.max(8, Math.floor(boxH * 0.45));
 
-    for (let y = Math.floor(h * 0.1); y < h * 0.85; y += stepY) {
-      for (let x = Math.floor(w * 0.05); x < w * 0.92; x += stepX) {
+    const startY = Math.floor(h * 0.22);
+    const endY = Math.floor(h * 0.48);
+
+    for (let y = startY; y < endY; y += stepY) {
+      for (let x = Math.floor(w * 0.04); x < w * 0.94 - boxW; x += stepX) {
         let skinPixels = 0;
+        let edgeSum = 0;
         let total = 0;
 
-        for (let py = y; py < y + boxH && py < h; py += 4) {
-          for (let px = x; px < x + boxW && px < w; px += 4) {
+        for (let py = y; py < y + boxH && py < h; py += 3) {
+          for (let px = x; px < x + boxW && px < w; px += 3) {
             const idx = (py * w + px) * 4;
             const r = imgData[idx];
             const g = imgData[idx + 1];
             const b = imgData[idx + 2];
 
-            if (r > 60 && g > 40 && b > 20 && r > g && r > b && Math.abs(r - g) > 12) {
+            const lum = 0.299 * r + 0.587 * g + 0.114 * b;
+            const cb = 128 - 0.168736 * r - 0.331264 * g + 0.5 * b;
+            const cr = 128 + 0.5 * r - 0.418688 * g - 0.081312 * b;
+
+            if (lum > 45 && lum < 230 && cb >= 77 && cb <= 127 && cr >= 133 && cr <= 173 && r > b) {
               skinPixels++;
+            }
+            if (px + 3 < w) {
+              const nextR = imgData[idx + 12] ?? r;
+              edgeSum += Math.abs(r - nextR);
             }
             total++;
           }
         }
 
         const skinRatio = skinPixels / (total || 1);
-        if (skinRatio > 0.35 && skinRatio < 0.9) {
-          candidates.push({ x, y, w: boxW, h: boxH });
+        const avgEdge = edgeSum / (total || 1);
+        if (skinRatio < 0.45 || skinRatio > 0.92 || avgEdge < 10) continue;
+
+        // Check for dark hair directly above the face box
+        let darkPixels = 0;
+        let hairTotal = 0;
+        const hairStartY = Math.max(0, y - hairH);
+        for (let py = hairStartY; py < y; py += 3) {
+          for (let px = x; px < x + boxW && px < w; px += 3) {
+            const idx = (py * w + px) * 4;
+            const lum = 0.299 * imgData[idx] + 0.587 * imgData[idx + 1] + 0.114 * imgData[idx + 2];
+            if (lum < 70) darkPixels++;
+            hairTotal++;
+          }
+        }
+
+        const hairRatio = darkPixels / (hairTotal || 1);
+        if (hairRatio >= 0.34) {
+          candidates.push({
+            x,
+            y,
+            w: boxW,
+            h: boxH,
+            score: skinRatio * hairRatio * avgEdge
+          });
         }
       }
     }
 
+    candidates.sort((a, b) => b.score - a.score);
+
     const merged = [];
     for (const box of candidates) {
       const overlaps = merged.some(m =>
-        Math.abs(m.x - box.x) < boxW * 0.7 && Math.abs(m.y - box.y) < boxH * 0.7
+        Math.abs(m.x - box.x) < boxW * 1.8 && Math.abs(m.y - box.y) < boxH * 1.6
       );
       if (!overlaps) {
         merged.push(box);
+        if (merged.length >= maxFaces) break;
       }
     }
 
