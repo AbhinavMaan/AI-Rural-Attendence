@@ -2,82 +2,66 @@ import React, { useState, useEffect } from 'react';
 import {
   BookOpen,
   Users,
-  Utensils,
   BarChart3,
   Database,
   CheckCircle2,
   AlertCircle,
-  WifiOff,
-  Sparkles,
-  School,
-  ArrowRight
+  WifiOff
 } from 'lucide-react';
 import { Navbar } from './components/Navbar';
 import { ClassSelector } from './components/ClassSelector';
 import { AttendanceCapture } from './components/AttendanceCapture';
 import { VerificationGrid } from './components/VerificationGrid';
-import { MidDayMealWidget } from './components/MidDayMealWidget';
 import { AnalyticsDashboard } from './components/AnalyticsDashboard';
 import { StudentRoster } from './components/StudentRoster';
 import { SyncManagerModal } from './components/SyncManagerModal';
-import { db, ensureLocalDataSeeded, saveLocalAttendance, getPendingSyncCount } from './db/attendanceDB';
+import { db, ensureLocalDataSeeded, saveLocalAttendance, saveLocalStudent, getPendingSyncCount } from './db/attendanceDB';
 import { syncEngine } from './services/syncEngine';
-import { translations } from './locales/i18n';
+
+const CLASS_ID = 'class-5a';
 
 export default function App() {
-  const [lang, setLang] = useState('en');
-  const t = translations[lang];
-
-  // Navigation tab: 'attendance' | 'roster' | 'mdm' | 'analytics'
   const [activeTab, setActiveTab] = useState('attendance');
 
-  // School Master Data
-  const [classes, setClasses] = useState([]);
-  const [selectedClassId, setSelectedClassId] = useState('class-5a');
+  const [classInfo, setClassInfo] = useState({
+    id: CLASS_ID,
+    name: 'Class 5',
+    section: 'A',
+    teacher_name: 'Ms. Sunita Verma'
+  });
   const [students, setStudents] = useState([]);
   const [selectedDate, setSelectedDate] = useState(new Date().toISOString().slice(0, 10));
-  const [selectedPeriod, setSelectedPeriod] = useState('Morning');
 
-  // Attendance Status Map: { studentId: 'P' | 'A' | 'E' | 'L' }
   const [attendanceMap, setAttendanceMap] = useState({});
   const [detectionMeta, setDetectionMeta] = useState(null);
   const [remarks, setRemarks] = useState('');
-  const [chronicAbsentIds, setChronicAbsentIds] = useState(['std-5a-05', 'std-5a-13']);
 
-  // Sync & Storage State
   const [syncState, setSyncState] = useState(syncEngine.getState());
   const [pendingCount, setPendingCount] = useState(0);
   const [isSyncModalOpen, setIsSyncModalOpen] = useState(false);
   const [isSaving, setIsSaving] = useState(false);
   const [toast, setToast] = useState(null);
 
-  // Initial Load & Offline Database Sync
   useEffect(() => {
-    // 1. Subscribe to sync engine events
     const unsub = syncEngine.subscribe((state) => {
       setSyncState(state);
       refreshPendingCount();
     });
 
-    // 2. Initialize database
     bootstrapApp();
-
     return () => unsub();
   }, []);
 
-  // When selected class changes, load its students and existing attendance
+  // Reload attendance whenever date or student list changes
   useEffect(() => {
-    loadClassStudents(selectedClassId);
-  }, [selectedClassId]);
-
-  // When date or class changes, look up if attendance was already recorded
-  useEffect(() => {
-    loadExistingAttendance(selectedClassId, selectedDate);
-  }, [selectedClassId, selectedDate]);
+    if (students.length > 0) {
+      loadExistingAttendance(CLASS_ID, selectedDate, students);
+    }
+  }, [selectedDate, students]);
 
   const showToast = (message, type = 'success') => {
     setToast({ message, type });
-    setTimeout(() => setToast(null), 4500);
+    setTimeout(() => setToast(null), 3500);
   };
 
   const refreshPendingCount = async () => {
@@ -89,13 +73,12 @@ export default function App() {
 
   const bootstrapApp = async () => {
     try {
-      // Fetch initial data from server if reachable to prime IndexedDB
       let initialData = null;
       try {
         const [clsRes, stdRes, attRes] = await Promise.all([
           fetch('/api/classes'),
-          fetch('/api/students'),
-          fetch('/api/attendance?limit=20')
+          fetch(`/api/students?class_id=${CLASS_ID}`),
+          fetch(`/api/attendance?class_id=${CLASS_ID}&limit=20`)
         ]);
         if (clsRes.ok && stdRes.ok) {
           const classesData = await clsRes.json();
@@ -104,447 +87,318 @@ export default function App() {
           initialData = { classes: classesData, students: studentsData, attendance: attendanceData };
         }
       } catch (err) {
-        console.warn('Network unreachable on startup, using existing IndexedDB data:', err);
+        console.warn('Offline startup, using local IndexedDB:', err);
       }
 
       await ensureLocalDataSeeded(initialData);
 
-      // Load classes from local IndexedDB
-      const localClasses = await db.classes.toArray();
-      if (localClasses.length > 0) {
-        setClasses(localClasses);
-        setSelectedClassId(localClasses[0].id);
+      const localClass = await db.classes.get(CLASS_ID);
+      if (localClass) {
+        setClassInfo(localClass);
       }
 
+      const localStudents = await db.students.where('class_id').equals(CLASS_ID).sortBy('roll_no');
+      setStudents(localStudents);
       await refreshPendingCount();
     } catch (err) {
-      console.error('App bootstrap error:', err);
+      console.error('Startup error:', err);
     }
   };
 
-  const loadClassStudents = async (classId) => {
-    try {
-      const localStudents = await db.students.where('class_id').equals(classId).sortBy('roll_no');
-      setStudents(localStudents);
-
-      // Default attendance map to all absent initially until AI scan or teacher marks
-      const initialMap = {};
-      localStudents.forEach(s => {
-        initialMap[s.id] = 'A';
-      });
-      setAttendanceMap(initialMap);
-    } catch (err) {
-      console.error('Error loading class students:', err);
-    }
-  };
-
-  const loadExistingAttendance = async (classId, date) => {
+  const loadExistingAttendance = async (classId, date, studentList) => {
     try {
       const record = await db.attendance_records
         .where({ class_id: classId, date: date })
         .first();
 
+      const newMap = {};
       if (record) {
-        const newMap = {};
-        students.forEach(s => {
-          if (record.present_student_ids?.includes(s.id)) newMap[s.id] = 'P';
-          else if (record.late_student_ids?.includes(s.id)) newMap[s.id] = 'L';
-          else newMap[s.id] = 'A';
+        studentList.forEach(s => {
+          newMap[s.id] = record.present_student_ids?.includes(s.id) ? 'P' : 'A';
         });
         setAttendanceMap(newMap);
         setRemarks(record.remarks || '');
-        if (record.detection_summary) {
-          setDetectionMeta(record.detection_summary);
-        }
+        setDetectionMeta(record.detection_summary || null);
+      } else {
+        // Reset cleanly when switching to a date with no saved record
+        studentList.forEach(s => {
+          newMap[s.id] = 'A';
+        });
+        setAttendanceMap(newMap);
+        setRemarks('');
+        setDetectionMeta(null);
       }
     } catch (err) {
-      console.warn('Error reading existing attendance:', err);
+      console.warn('Error loading attendance:', err);
     }
   };
 
-  // Callback when AI detects present students on photo
   const handleDetectionsApplied = (presentStudentIds, scanResults) => {
     setDetectionMeta(scanResults);
-    setAttendanceMap(prev => {
-      const next = { ...prev };
+    setAttendanceMap(() => {
+      const next = {};
       students.forEach(s => {
-        if (presentStudentIds.includes(s.id)) {
-          next[s.id] = 'P';
-        } else {
-          // If not in present list, leave as absent
-          next[s.id] = 'A';
-        }
+        next[s.id] = presentStudentIds.includes(s.id) ? 'P' : 'A';
       });
       return next;
     });
-
-    showToast(`AI identified ${presentStudentIds.length} students! Roster updated for verification.`, 'info');
+    showToast(`Detected ${presentStudentIds.length} student(s) present.`, 'info');
   };
 
-  // Toggle single student status
   const handleUpdateStudentStatus = (studentId, status) => {
-    setAttendanceMap(prev => ({
-      ...prev,
-      [studentId]: status
-    }));
+    setAttendanceMap(prev => ({ ...prev, [studentId]: status }));
   };
 
-  // Mark all enrolled present
   const handleMarkAllPresent = () => {
     const updated = {};
-    students.forEach(s => {
-      updated[s.id] = 'P';
-    });
+    students.forEach(s => { updated[s.id] = 'P'; });
     setAttendanceMap(updated);
   };
 
-  // Clear all
-  const handleClearAll = () => {
+  const handleMarkAllAbsent = () => {
     const updated = {};
-    students.forEach(s => {
-      updated[s.id] = 'A';
-    });
+    students.forEach(s => { updated[s.id] = 'A'; });
     setAttendanceMap(updated);
   };
 
-  // Save Attendance to local IndexedDB and trigger sync
   const handleSaveAttendance = async () => {
     setIsSaving(true);
     try {
       const presentIds = [];
       const absentIds = [];
-      const lateIds = [];
 
-      Object.entries(attendanceMap).forEach(([id, status]) => {
-        if (status === 'P') presentIds.push(id);
-        else if (status === 'L') lateIds.push(id);
-        else absentIds.push(id);
+      students.forEach(s => {
+        if (attendanceMap[s.id] === 'P') presentIds.push(s.id);
+        else absentIds.push(s.id);
       });
 
-      const totalEnrolled = students.length;
-      const presentCount = presentIds.length + lateIds.length;
-      const absentCount = absentIds.length;
-
-      const recordId = `att-${selectedClassId}-${selectedDate}`;
       const record = {
-        id: recordId,
-        school_id: 'school-rampur-01',
-        class_id: selectedClassId,
+        id: `att-${CLASS_ID}-${selectedDate}`,
+        school_id: 'school-01',
+        class_id: CLASS_ID,
         date: selectedDate,
-        period: selectedPeriod,
-        teacher_id: 'teacher-sunita',
-        total_enrolled: totalEnrolled,
-        present_count: presentCount,
-        absent_count: absentCount,
+        teacher_id: 'teacher-01',
+        total_enrolled: students.length,
+        present_count: presentIds.length,
+        absent_count: absentIds.length,
         present_student_ids: presentIds,
         absent_student_ids: absentIds,
-        late_student_ids: lateIds,
         detection_summary: detectionMeta,
         method: detectionMeta ? 'ai_assisted' : 'manual',
-        remarks: remarks || 'Saved via Rural School Attendance PWA',
+        remarks: remarks || 'Daily attendance',
         client_created_at: new Date().toISOString()
       };
 
-      // 1. Save locally to IndexedDB
       await saveLocalAttendance(record);
       await refreshPendingCount();
 
-      // 2. If online and not simulated offline, trigger background sync
       if (syncState.isOnline && !syncState.isSimulatedOffline) {
-        showToast(t.savedLocally + ' Syncing to central database...', 'success');
+        showToast('Saved locally. Syncing with server...', 'success');
         syncEngine.triggerSync().then((res) => {
           if (res.success) {
             refreshPendingCount();
-            showToast(t.syncedWithServer, 'success');
+            showToast('Attendance synced with server.', 'success');
           }
         });
       } else {
-        showToast(t.savedLocally + ' (1 record pending sync)', 'warning');
+        showToast('Saved offline. Will sync when online.', 'warning');
       }
-
       return true;
     } catch (err) {
-      console.error('Failed to save attendance:', err);
-      showToast('Error saving attendance: ' + err.message, 'error');
+      console.error('Save attendance error:', err);
+      showToast('Failed to save attendance: ' + err.message, 'error');
       return false;
     } finally {
       setIsSaving(false);
     }
   };
 
-  // Trigger manual sync from UI
+  const handleStudentAdded = async (newStudent) => {
+    await saveLocalStudent(newStudent);
+    setStudents(prev => [...prev, newStudent].sort((a, b) => a.roll_no - b.roll_no));
+    setAttendanceMap(prev => ({ ...prev, [newStudent.id]: 'A' }));
+    await refreshPendingCount();
+    showToast(`Added ${newStudent.first_name} ${newStudent.last_name}.`, 'success');
+
+    if (syncState.isOnline && !syncState.isSimulatedOffline) {
+      syncEngine.triggerSync().then(refreshPendingCount);
+    }
+  };
+
+  const handleStudentUpdated = async (updatedStudent) => {
+    await saveLocalStudent(updatedStudent);
+    setStudents(prev =>
+      prev.map(s => (s.id === updatedStudent.id ? updatedStudent : s)).sort((a, b) => a.roll_no - b.roll_no)
+    );
+    await refreshPendingCount();
+    showToast(`Updated ${updatedStudent.first_name} ${updatedStudent.last_name}.`, 'success');
+
+    if (syncState.isOnline && !syncState.isSimulatedOffline) {
+      syncEngine.triggerSync().then(refreshPendingCount);
+    }
+  };
+
   const handleTriggerSync = async () => {
     const res = await syncEngine.triggerSync();
     await refreshPendingCount();
     return res;
   };
 
-  // Toggle offline simulation
-  const handleToggleSimulatedOffline = () => {
-    syncEngine.toggleSimulatedOffline();
-  };
-
-  const selectedClass = classes.find(c => c.id === selectedClassId) || {
-    name: 'Class 5',
-    section: 'A',
-    teacher_name: 'Smt. Sunita Verma'
-  };
-
-  const presentCountForMDM = Object.values(attendanceMap).filter(s => s === 'P' || s === 'L').length;
-
   return (
-    <div className="min-h-screen bg-rural-warm flex flex-col selection:bg-emerald-500 selection:text-white">
+    <div className="min-h-screen bg-gray-100 flex flex-col">
 
-      {/* Top Navbar */}
       <Navbar
-        lang={lang}
-        setLang={setLang}
         syncState={syncState}
         pendingCount={pendingCount}
-        onTriggerSync={handleTriggerSync}
-        onToggleSimulatedOffline={handleToggleSimulatedOffline}
+        onToggleSimulatedOffline={() => syncEngine.toggleSimulatedOffline()}
         onOpenSyncModal={() => setIsSyncModalOpen(true)}
       />
 
-      {/* Offline Alert Ribbon (When Disconnected or Simulated Offline) */}
       {!syncState.isOnline && (
-        <div className="bg-amber-500 text-amber-950 px-4 py-2 text-xs font-bold flex items-center justify-between shadow-xs sticky top-16 z-30">
+        <div className="bg-amber-400 text-gray-900 px-4 py-1.5 text-xs font-semibold flex items-center justify-between sticky top-14 z-30">
           <div className="flex items-center space-x-2">
-            <WifiOff className="w-4 h-4 text-amber-900" />
+            <WifiOff className="w-4 h-4" />
             <span>
-              {syncState.isSimulatedOffline ? 'Testing Simulated Offline Mode' : 'No Internet Connection Detected'}:
-              All photos, face matching, and attendance are operating 100% locally on your device.
+              Offline Mode: Data is saved locally on this device and will sync automatically when connected.
             </span>
           </div>
-          <button
-            onClick={() => setIsSyncModalOpen(true)}
-            className="underline hover:text-black font-extrabold ml-4 shrink-0"
-          >
-            View Sync Queue ({pendingCount})
-          </button>
+          {pendingCount > 0 && (
+            <button onClick={() => setIsSyncModalOpen(true)} className="underline">
+              Pending: {pendingCount}
+            </button>
+          )}
         </div>
       )}
 
-      {/* Toast Notification */}
       {toast && (
-        <div className="fixed bottom-6 right-6 z-50 animate-bounce">
-          <div className={`p-4 rounded-2xl shadow-xl flex items-center space-x-3 text-sm font-bold border ${
+        <div className="fixed bottom-4 right-4 z-50">
+          <div className={`px-4 py-2.5 rounded-md shadow-lg text-xs font-semibold flex items-center space-x-2 border ${
             toast.type === 'success'
-              ? 'bg-emerald-800 text-white border-emerald-600'
+              ? 'bg-green-700 text-white border-green-600'
               : toast.type === 'warning'
-              ? 'bg-amber-600 text-white border-amber-500'
-              : toast.type === 'info'
-              ? 'bg-sky-800 text-white border-sky-600'
-              : 'bg-rose-800 text-white border-rose-600'
+              ? 'bg-amber-500 text-gray-900 border-amber-400'
+              : toast.type === 'error'
+              ? 'bg-red-700 text-white border-red-600'
+              : 'bg-blue-700 text-white border-blue-600'
           }`}>
-            {toast.type === 'success' && <CheckCircle2 className="w-5 h-5 text-emerald-300" />}
-            {toast.type === 'warning' && <AlertCircle className="w-5 h-5 text-amber-200" />}
-            {toast.type === 'info' && <Sparkles className="w-5 h-5 text-sky-200" />}
+            {toast.type === 'error' ? <AlertCircle className="w-4 h-4" /> : <CheckCircle2 className="w-4 h-4" />}
             <span>{toast.message}</span>
           </div>
         </div>
       )}
 
-      {/* Main Content Area */}
-      <main className="flex-1 max-w-7xl w-full mx-auto px-4 sm:px-6 lg:px-8 py-6">
+      <main className="flex-1 max-w-6xl w-full mx-auto px-4 py-5">
 
-        {/* Tab Navigation */}
-        <div className="flex items-center space-x-2 border-b border-stone-200 mb-6 overflow-x-auto pb-1 text-sm font-bold">
+        {/* Navigation Tabs */}
+        <div className="flex items-center space-x-2 border-b border-gray-300 mb-5 overflow-x-auto text-sm font-medium">
           <button
             onClick={() => setActiveTab('attendance')}
-            className={`pb-3 px-3 transition-colors flex items-center space-x-2 border-b-2 whitespace-nowrap ${
+            className={`pb-2.5 px-3 flex items-center space-x-1.5 border-b-2 whitespace-nowrap ${
               activeTab === 'attendance'
-                ? 'border-emerald-600 text-emerald-800 font-black'
-                : 'border-transparent text-slate-500 hover:text-slate-800'
+                ? 'border-blue-600 text-blue-700 font-semibold'
+                : 'border-transparent text-gray-600 hover:text-gray-900'
             }`}
           >
             <BookOpen className="w-4 h-4" />
-            <span>{t.tabAttendance}</span>
-          </button>
-
-          <button
-            onClick={() => setActiveTab('mdm')}
-            className={`pb-3 px-3 transition-colors flex items-center space-x-2 border-b-2 whitespace-nowrap ${
-              activeTab === 'mdm'
-                ? 'border-emerald-600 text-emerald-800 font-black'
-                : 'border-transparent text-slate-500 hover:text-slate-800'
-            }`}
-          >
-            <Utensils className="w-4 h-4" />
-            <span>{t.tabMdm}</span>
-            <span className="text-xs bg-amber-200 text-amber-900 px-2 py-0.5 rounded-full font-extrabold">
-              {presentCountForMDM}
-            </span>
+            <span>Take Attendance</span>
           </button>
 
           <button
             onClick={() => setActiveTab('roster')}
-            className={`pb-3 px-3 transition-colors flex items-center space-x-2 border-b-2 whitespace-nowrap ${
+            className={`pb-2.5 px-3 flex items-center space-x-1.5 border-b-2 whitespace-nowrap ${
               activeTab === 'roster'
-                ? 'border-emerald-600 text-emerald-800 font-black'
-                : 'border-transparent text-slate-500 hover:text-slate-800'
+                ? 'border-blue-600 text-blue-700 font-semibold'
+                : 'border-transparent text-gray-600 hover:text-gray-900'
             }`}
           >
             <Users className="w-4 h-4" />
-            <span>{t.tabRoster}</span>
-            <span className="text-xs bg-stone-200 text-slate-700 px-2 py-0.5 rounded-full">
-              {students.length}
-            </span>
+            <span>Students ({students.length})</span>
           </button>
 
           <button
             onClick={() => setActiveTab('analytics')}
-            className={`pb-3 px-3 transition-colors flex items-center space-x-2 border-b-2 whitespace-nowrap ${
+            className={`pb-2.5 px-3 flex items-center space-x-1.5 border-b-2 whitespace-nowrap ${
               activeTab === 'analytics'
-                ? 'border-emerald-600 text-emerald-800 font-black'
-                : 'border-transparent text-slate-500 hover:text-slate-800'
+                ? 'border-blue-600 text-blue-700 font-semibold'
+                : 'border-transparent text-gray-600 hover:text-gray-900'
             }`}
           >
             <BarChart3 className="w-4 h-4" />
-            <span>{t.tabAnalytics}</span>
+            <span>Reports</span>
           </button>
 
           <button
             onClick={() => setIsSyncModalOpen(true)}
-            className={`pb-3 px-3 transition-colors flex items-center space-x-2 border-b-2 whitespace-nowrap ${
-              pendingCount > 0 ? 'text-amber-700 font-bold' : 'text-slate-500 hover:text-slate-800 border-transparent'
+            className={`pb-2.5 px-3 flex items-center space-x-1.5 border-b-2 border-transparent whitespace-nowrap ${
+              pendingCount > 0 ? 'text-amber-700 font-semibold' : 'text-gray-600 hover:text-gray-900'
             }`}
           >
             <Database className="w-4 h-4" />
-            <span>{t.tabSync} ({pendingCount})</span>
+            <span>Sync Queue ({pendingCount})</span>
           </button>
         </div>
 
-        {/* TAB 1: ATTENDANCE CAPTURE & VERIFICATION */}
         {activeTab === 'attendance' && (
           <div>
-            {/* Class & Date Selector Header */}
             <ClassSelector
-              classes={classes}
-              selectedClassId={selectedClassId}
-              onSelectClass={setSelectedClassId}
+              classInfo={classInfo}
               selectedDate={selectedDate}
               onSelectDate={setSelectedDate}
-              selectedPeriod={selectedPeriod}
-              onSelectPeriod={setSelectedPeriod}
               enrolledCount={students.length}
-              currentTeacher={selectedClass.teacher_name}
-              lang={lang}
             />
 
-            {/* AI Classroom Photo Capture Canvas */}
             <AttendanceCapture
               enrolledStudents={students}
               onDetectionsApplied={handleDetectionsApplied}
-              lang={lang}
             />
 
-            {/* Teacher Verification Grid & Roster Actions */}
             <VerificationGrid
               students={students}
               attendanceMap={attendanceMap}
               onUpdateStatus={handleUpdateStudentStatus}
               onMarkAllPresent={handleMarkAllPresent}
-              onClearAll={handleClearAll}
+              onMarkAllAbsent={handleMarkAllAbsent}
               onSaveAttendance={handleSaveAttendance}
               isSaving={isSaving}
               detectionMeta={detectionMeta}
               remarks={remarks}
               setRemarks={setRemarks}
-              chronicAbsentIds={chronicAbsentIds}
-              lang={lang}
-            />
-
-            {/* Quick MDM Peek Bar */}
-            <MidDayMealWidget
-              presentCount={presentCountForMDM}
-              classSection={`${selectedClass.name} ${selectedClass.section}`}
-              date={selectedDate}
-              isUpperPrimary={selectedClass.name.includes('6')}
-              lang={lang}
             />
           </div>
         )}
 
-        {/* TAB 2: MID-DAY MEAL CALCULATOR */}
-        {activeTab === 'mdm' && (
-          <div>
-            <ClassSelector
-              classes={classes}
-              selectedClassId={selectedClassId}
-              onSelectClass={setSelectedClassId}
-              selectedDate={selectedDate}
-              onSelectDate={setSelectedDate}
-              selectedPeriod={selectedPeriod}
-              onSelectPeriod={setSelectedPeriod}
-              enrolledCount={students.length}
-              currentTeacher={selectedClass.teacher_name}
-              lang={lang}
-            />
-
-            <MidDayMealWidget
-              presentCount={presentCountForMDM}
-              classSection={`${selectedClass.name} ${selectedClass.section}`}
-              date={selectedDate}
-              isUpperPrimary={selectedClass.name.includes('6')}
-              lang={lang}
-            />
-          </div>
-        )}
-
-        {/* TAB 3: STUDENT ROSTER & ENROLLMENT */}
         {activeTab === 'roster' && (
           <div>
             <ClassSelector
-              classes={classes}
-              selectedClassId={selectedClassId}
-              onSelectClass={setSelectedClassId}
+              classInfo={classInfo}
               selectedDate={selectedDate}
               onSelectDate={setSelectedDate}
-              selectedPeriod={selectedPeriod}
-              onSelectPeriod={setSelectedPeriod}
               enrolledCount={students.length}
-              currentTeacher={selectedClass.teacher_name}
-              lang={lang}
             />
 
             <StudentRoster
               students={students}
-              selectedClassId={selectedClassId}
-              onStudentAdded={(newStudent) => {
-                setStudents(prev => [...prev, newStudent]);
-                showToast(`Enrolled ${newStudent.first_name} ${newStudent.last_name} successfully!`, 'success');
-              }}
-              lang={lang}
+              selectedClassId={CLASS_ID}
+              onStudentAdded={handleStudentAdded}
+              onStudentUpdated={handleStudentUpdated}
             />
           </div>
         )}
 
-        {/* TAB 4: ANALYTICS & REPORTS */}
-        {activeTab === 'analytics' && (
-          <AnalyticsDashboard lang={lang} />
-        )}
+        {activeTab === 'analytics' && <AnalyticsDashboard />}
 
       </main>
 
-      {/* Sync Manager Modal */}
       <SyncManagerModal
         isOpen={isSyncModalOpen}
         onClose={() => setIsSyncModalOpen(false)}
         syncState={syncState}
         onTriggerSync={handleTriggerSync}
-        onToggleSimulatedOffline={handleToggleSimulatedOffline}
-        lang={lang}
+        onToggleSimulatedOffline={() => syncEngine.toggleSimulatedOffline()}
       />
 
-      {/* Footer */}
-      <footer className="bg-stone-100 border-t border-stone-200 py-4 px-6 text-center text-xs text-slate-500">
-        <p>
-          शासकीय एकीकृत माध्यमिक शाला, रामपुर (शिवपुरी, म.प्र.) • School UDISE: 23140508901
-        </p>
-        <p className="mt-1 text-[11px] text-slate-400">
-          ShalaHaziri AI • Offline-First Progressive Web Application for Rural Education Systems
-        </p>
+      <footer className="bg-white border-t border-gray-200 py-3 px-4 text-center text-xs text-gray-500">
+        Class Attendance System • Class 5-A • Offline-First PWA
       </footer>
 
     </div>

@@ -2,10 +2,10 @@ import Dexie from 'dexie';
 
 export class AttendanceDatabase extends Dexie {
   constructor() {
-    super('ShalaHaziriDB');
-    this.version(1).stores({
+    super('SmartAttendanceDB');
+    this.version(2).stores({
       classes: 'id, name, section',
-      students: 'id, class_id, roll_no, [class_id+roll_no], is_active',
+      students: 'id, class_id, roll_no, [class_id+roll_no], is_active, updated_at',
       attendance_records: 'id, class_id, date, [class_id+date], synced, updated_at',
       sync_queue: '++id, type, record_id, status, timestamp',
       app_settings: 'key'
@@ -15,31 +15,38 @@ export class AttendanceDatabase extends Dexie {
 
 export const db = new AttendanceDatabase();
 
-// Seed initial offline cache from static / default data if empty
+// Initialize local IndexedDB from server data
 export async function ensureLocalDataSeeded(initialData) {
-  const classCount = await db.classes.count();
-  if (classCount === 0 && initialData) {
-    if (initialData.classes?.length) {
-      await db.classes.bulkPut(initialData.classes);
-    }
-    if (initialData.students?.length) {
-      await db.students.bulkPut(initialData.students);
-    }
-    if (initialData.attendance?.length) {
-      await db.attendance_records.bulkPut(
-        initialData.attendance.map(a => ({ ...a, synced: 1 }))
-      );
-    }
-    console.log('[IndexedDB] Local database initialized with school master data.');
+  if (!initialData) return;
+
+  // Keep only the single class from server
+  if (initialData.classes?.length) {
+    await db.classes.clear();
+    await db.classes.bulkPut(initialData.classes);
+  }
+
+  const studentCount = await db.students.count();
+  const hasOtherClasses = await db.students.where('class_id').notEqual('class-5a').count();
+  const hasOldSeedStudent = await db.students.get('std-5a-09');
+
+  // If empty or contains old seeded/multi-class data, reset to clean single-class data
+  if ((studentCount === 0 || hasOtherClasses > 0 || hasOldSeedStudent) && initialData.students?.length) {
+    await db.students.clear();
+    await db.students.bulkPut(initialData.students);
+  }
+
+  const attCount = await db.attendance_records.count();
+  if (attCount === 0 && initialData.attendance?.length) {
+    await db.attendance_records.bulkPut(
+      initialData.attendance.map(a => ({ ...a, synced: 1 }))
+    );
   }
 }
 
-// Get pending sync items count
 export async function getPendingSyncCount() {
   return await db.sync_queue.where('status').equals('pending').count();
 }
 
-// Save or update an attendance record locally
 export async function saveLocalAttendance(record) {
   const now = new Date().toISOString();
   const recordToSave = {
@@ -49,11 +56,8 @@ export async function saveLocalAttendance(record) {
     client_created_at: record.client_created_at || now
   };
 
-  // 1. Put into local attendance table
   await db.attendance_records.put(recordToSave);
 
-  // 2. Queue for background sync
-  // Check if already in queue for this record_id
   const existingQueueItem = await db.sync_queue
     .where({ record_id: recordToSave.id, status: 'pending' })
     .first();
@@ -78,7 +82,38 @@ export async function saveLocalAttendance(record) {
   return recordToSave;
 }
 
-// Mark record as synced after successful push
+export async function saveLocalStudent(student) {
+  const now = new Date().toISOString();
+  const studentToSave = {
+    ...student,
+    updated_at: now
+  };
+
+  await db.students.put(studentToSave);
+
+  const existingQueue = await db.sync_queue
+    .where({ record_id: studentToSave.id, status: 'pending' })
+    .first();
+
+  if (existingQueue) {
+    await db.sync_queue.update(existingQueue.id, {
+      payload: studentToSave,
+      timestamp: now
+    });
+  } else {
+    await db.sync_queue.add({
+      type: 'UPSERT_STUDENT',
+      record_id: studentToSave.id,
+      payload: studentToSave,
+      status: 'pending',
+      retry_count: 0,
+      timestamp: now
+    });
+  }
+
+  return studentToSave;
+}
+
 export async function markRecordAsSynced(recordId, serverTimestamp) {
   await db.attendance_records.update(recordId, {
     synced: 1,

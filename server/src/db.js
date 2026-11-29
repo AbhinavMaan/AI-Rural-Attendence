@@ -62,14 +62,12 @@ export function initDB() {
       school_id TEXT NOT NULL,
       class_id TEXT NOT NULL,
       date TEXT NOT NULL,
-      period TEXT DEFAULT 'Morning',
       teacher_id TEXT,
       total_enrolled INTEGER DEFAULT 0,
       present_count INTEGER DEFAULT 0,
       absent_count INTEGER DEFAULT 0,
       present_student_ids TEXT, -- JSON array
       absent_student_ids TEXT,  -- JSON array
-      late_student_ids TEXT,    -- JSON array
       capture_photo_url TEXT,
       detection_summary TEXT,   -- JSON
       method TEXT DEFAULT 'ai_assisted',
@@ -77,23 +75,6 @@ export function initDB() {
       synced_at TEXT DEFAULT CURRENT_TIMESTAMP,
       client_created_at TEXT,
       updated_at TEXT DEFAULT CURRENT_TIMESTAMP
-    );
-
-    CREATE TABLE IF NOT EXISTS mid_day_meals (
-      id TEXT PRIMARY KEY,
-      date TEXT NOT NULL,
-      school_id TEXT NOT NULL,
-      present_students INTEGER DEFAULT 0,
-      primary_students INTEGER DEFAULT 0,
-      upper_primary_students INTEGER DEFAULT 0,
-      rice_kg REAL DEFAULT 0,
-      dal_kg REAL DEFAULT 0,
-      oil_liters REAL DEFAULT 0,
-      veggies_kg REAL DEFAULT 0,
-      cooking_cost_inr REAL DEFAULT 0,
-      prepared_by TEXT,
-      status TEXT DEFAULT 'prepared',
-      created_at TEXT DEFAULT CURRENT_TIMESTAMP
     );
 
     CREATE TABLE IF NOT EXISTS sync_audit_log (

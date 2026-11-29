@@ -97,16 +97,21 @@ class SyncEngine {
         .filter(item => item.type === 'UPSERT_ATTENDANCE')
         .map(item => item.payload);
 
-      let pushResult = { inserted: 0, updated: 0 };
+      const studentsToPush = pendingQueue
+        .filter(item => item.type === 'UPSERT_STUDENT' || item.type === 'ENROLL_STUDENT')
+        .map(item => item.payload);
 
-      if (attendanceToPush.length > 0) {
-        console.log(`[SyncEngine] Pushing ${attendanceToPush.length} attendance records to central server...`);
+      let pushResult = { inserted: 0, updated: 0, studentsUpdated: 0 };
+
+      if (attendanceToPush.length > 0 || studentsToPush.length > 0) {
+        console.log(`[SyncEngine] Pushing ${attendanceToPush.length} attendance records, ${studentsToPush.length} student updates...`);
         const res = await fetch('/api/sync/push', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
             client_id: 'pwa-rural-teacher-device',
-            records: attendanceToPush
+            records: attendanceToPush,
+            students: studentsToPush
           })
         });
 
@@ -116,13 +121,21 @@ class SyncEngine {
 
         pushResult = await res.json();
 
-        // Mark all local records as synced
+        // Mark local attendance records as synced
         for (const record of attendanceToPush) {
           await markRecordAsSynced(record.id, pushResult.server_timestamp);
         }
+
+        // Clean student queue items
+        for (const student of studentsToPush) {
+          const qItems = await db.sync_queue.where({ record_id: student.id }).toArray();
+          for (const item of qItems) {
+            await db.sync_queue.delete(item.id);
+          }
+        }
       }
 
-      // 2. PULL: Fetch any new updates from central server
+      // 2. PULL: Fetch latest updates from central server
       const lastPull = this.lastSyncTime || '1970-01-01T00:00:00.000Z';
       const pullRes = await fetch(`/api/sync/pull?since=${encodeURIComponent(lastPull)}`);
       if (pullRes.ok) {
@@ -140,9 +153,10 @@ class SyncEngine {
 
       return {
         success: true,
-        pushed: attendanceToPush.length,
+        pushed: attendanceToPush.length + studentsToPush.length,
         inserted: pushResult.inserted || 0,
         updated: pushResult.updated || 0,
+        studentsUpdated: pushResult.studentsUpdated || 0,
         timestamp: this.lastSyncTime
       };
     } catch (err) {

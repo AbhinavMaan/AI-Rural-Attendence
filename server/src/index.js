@@ -27,7 +27,7 @@ app.use(express.json({ limit: '50mb' }));
 app.get('/api/health', (req, res) => {
   res.json({
     status: 'online',
-    service: 'Rural School Attendance Central Server',
+    service: 'Student Attendance Server',
     server_time: new Date().toISOString(),
     version: '1.0.0'
   });
@@ -63,7 +63,6 @@ app.get('/api/students', (req, res) => {
   query += ' ORDER BY roll_no ASC';
   const students = db.prepare(query).all(...params);
 
-  // Parse face_descriptor from JSON string if needed
   const formatted = students.map(s => {
     let desc = null;
     try {
@@ -86,7 +85,7 @@ app.post('/api/students', (req, res) => {
   } = req.body;
 
   const studentId = id || `std-${class_id}-${Date.now()}`;
-  const descriptorStr = face_descriptor ? JSON.stringify(face_descriptor) : null;
+  const descriptorStr = face_descriptor ? (typeof face_descriptor === 'string' ? face_descriptor : JSON.stringify(face_descriptor)) : null;
 
   try {
     db.prepare(`
@@ -100,6 +99,7 @@ app.post('/api/students', (req, res) => {
         first_name = excluded.first_name,
         last_name = excluded.last_name,
         gender = excluded.gender,
+        date_of_birth = COALESCE(excluded.date_of_birth, date_of_birth),
         guardian_name = excluded.guardian_name,
         guardian_contact = excluded.guardian_contact,
         address = excluded.address,
@@ -107,19 +107,63 @@ app.post('/api/students', (req, res) => {
         face_descriptor = COALESCE(excluded.face_descriptor, face_descriptor),
         updated_at = CURRENT_TIMESTAMP
     `).run(
-      studentId, class_id, roll_no, first_name, last_name,
-      gender, date_of_birth, guardian_name, guardian_contact,
-      address, photo_url, descriptorStr
+      studentId, class_id, roll_no ?? 0, first_name, last_name,
+      gender ?? 'M', date_of_birth ?? null, guardian_name ?? null, guardian_contact ?? null,
+      address ?? null, photo_url ?? null, descriptorStr ?? null
     );
 
     res.status(201).json({ success: true, id: studentId });
   } catch (err) {
-    console.error('Error adding student:', err);
+    console.error('Error adding/updating student:', err);
     res.status(500).json({ error: err.message });
   }
 });
 
-// Attendance Records List
+// Edit / Update existing student
+app.put('/api/students/:id', (req, res) => {
+  const { id } = req.params;
+  const {
+    roll_no, first_name, last_name, gender, date_of_birth,
+    guardian_name, guardian_contact, address, photo_url, face_descriptor
+  } = req.body;
+
+  const descriptorStr = face_descriptor ? (typeof face_descriptor === 'string' ? face_descriptor : JSON.stringify(face_descriptor)) : null;
+
+  try {
+    const existing = db.prepare('SELECT * FROM students WHERE id = ?').get(id);
+    if (!existing) {
+      return res.status(404).json({ error: 'Student not found' });
+    }
+
+    db.prepare(`
+      UPDATE students SET
+        roll_no = COALESCE(?, roll_no),
+        first_name = COALESCE(?, first_name),
+        last_name = COALESCE(?, last_name),
+        gender = COALESCE(?, gender),
+        date_of_birth = COALESCE(?, date_of_birth),
+        guardian_name = COALESCE(?, guardian_name),
+        guardian_contact = COALESCE(?, guardian_contact),
+        address = COALESCE(?, address),
+        photo_url = COALESCE(?, photo_url),
+        face_descriptor = COALESCE(?, face_descriptor),
+        updated_at = CURRENT_TIMESTAMP
+      WHERE id = ?
+    `).run(
+      roll_no ?? null, first_name ?? null, last_name ?? null, gender ?? null, date_of_birth ?? null,
+      guardian_name ?? null, guardian_contact ?? null, address ?? null, photo_url ?? null, descriptorStr ?? null,
+      id
+    );
+
+    const updated = db.prepare('SELECT * FROM students WHERE id = ?').get(id);
+    res.json({ success: true, student: updated });
+  } catch (err) {
+    console.error('Error updating student details:', err);
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// Attendance Records List (Daily)
 app.get('/api/attendance', (req, res) => {
   const { class_id, date, limit } = req.query;
   let query = 'SELECT * FROM attendance_records WHERE 1=1';
@@ -145,14 +189,13 @@ app.get('/api/attendance', (req, res) => {
     ...r,
     present_student_ids: r.present_student_ids ? JSON.parse(r.present_student_ids) : [],
     absent_student_ids: r.absent_student_ids ? JSON.parse(r.absent_student_ids) : [],
-    late_student_ids: r.late_student_ids ? JSON.parse(r.late_student_ids) : [],
     detection_summary: r.detection_summary ? JSON.parse(r.detection_summary) : null
   }));
 
   res.json(formatted);
 });
 
-// Single Attendance Record Save / Upsert
+// Single Daily Attendance Record Save / Upsert
 app.post('/api/attendance', (req, res) => {
   const record = req.body;
   const recId = record.id || `att-${record.class_id}-${record.date}`;
@@ -160,18 +203,17 @@ app.post('/api/attendance', (req, res) => {
   try {
     db.prepare(`
       INSERT INTO attendance_records (
-        id, school_id, class_id, date, period, teacher_id,
+        id, school_id, class_id, date, teacher_id,
         total_enrolled, present_count, absent_count,
-        present_student_ids, absent_student_ids, late_student_ids,
+        present_student_ids, absent_student_ids,
         capture_photo_url, detection_summary, method, remarks,
         synced_at, client_created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP, ?, CURRENT_TIMESTAMP)
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP, ?, CURRENT_TIMESTAMP)
       ON CONFLICT(id) DO UPDATE SET
         present_count = excluded.present_count,
         absent_count = excluded.absent_count,
         present_student_ids = excluded.present_student_ids,
         absent_student_ids = excluded.absent_student_ids,
-        late_student_ids = excluded.late_student_ids,
         capture_photo_url = COALESCE(excluded.capture_photo_url, capture_photo_url),
         detection_summary = excluded.detection_summary,
         method = excluded.method,
@@ -180,17 +222,15 @@ app.post('/api/attendance', (req, res) => {
         updated_at = CURRENT_TIMESTAMP
     `).run(
       recId,
-      record.school_id || 'school-rampur-01',
+      record.school_id || 'school-01',
       record.class_id,
       record.date,
-      record.period || 'Morning',
       record.teacher_id || 'teacher-01',
       record.total_enrolled || 0,
       record.present_count || (record.present_student_ids?.length || 0),
       record.absent_count || (record.absent_student_ids?.length || 0),
       JSON.stringify(record.present_student_ids || []),
       JSON.stringify(record.absent_student_ids || []),
-      JSON.stringify(record.late_student_ids || []),
       record.capture_photo_url || null,
       record.detection_summary ? JSON.stringify(record.detection_summary) : null,
       record.method || 'ai_assisted',
@@ -200,33 +240,33 @@ app.post('/api/attendance', (req, res) => {
 
     res.json({ success: true, id: recId, synced_at: new Date().toISOString() });
   } catch (err) {
-    console.error('Save attendance error:', err);
+    console.error('Save daily attendance error:', err);
     res.status(500).json({ error: err.message });
   }
 });
 
-// SYNC PUSH: Batch sync from offline client
+// SYNC PUSH: Batch sync from offline client (records + student updates)
 app.post('/api/sync/push', (req, res) => {
   const { client_id, records = [], students = [] } = req.body;
-  console.log(`[Sync Push] Received from client ${client_id}: ${records.length} attendance records, ${students.length} student updates.`);
+  console.log(`[Sync Push] Client ${client_id}: ${records.length} attendance records, ${students.length} student updates.`);
 
   let inserted = 0;
   let updated = 0;
+  let studentsUpdated = 0;
 
   const insertAttStmt = db.prepare(`
     INSERT INTO attendance_records (
-      id, school_id, class_id, date, period, teacher_id,
+      id, school_id, class_id, date, teacher_id,
       total_enrolled, present_count, absent_count,
-      present_student_ids, absent_student_ids, late_student_ids,
+      present_student_ids, absent_student_ids,
       capture_photo_url, detection_summary, method, remarks,
       synced_at, client_created_at, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP, ?, CURRENT_TIMESTAMP)
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP, ?, CURRENT_TIMESTAMP)
     ON CONFLICT(id) DO UPDATE SET
       present_count = excluded.present_count,
       absent_count = excluded.absent_count,
       present_student_ids = excluded.present_student_ids,
       absent_student_ids = excluded.absent_student_ids,
-      late_student_ids = excluded.late_student_ids,
       capture_photo_url = COALESCE(excluded.capture_photo_url, capture_photo_url),
       detection_summary = excluded.detection_summary,
       method = excluded.method,
@@ -235,9 +275,29 @@ app.post('/api/sync/push', (req, res) => {
       updated_at = CURRENT_TIMESTAMP
   `);
 
+  const upsertStudentStmt = db.prepare(`
+    INSERT INTO students (
+      id, class_id, roll_no, first_name, last_name,
+      gender, date_of_birth, guardian_name, guardian_contact,
+      address, photo_url, face_descriptor, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+    ON CONFLICT(id) DO UPDATE SET
+      roll_no = excluded.roll_no,
+      first_name = excluded.first_name,
+      last_name = excluded.last_name,
+      gender = excluded.gender,
+      guardian_name = excluded.guardian_name,
+      guardian_contact = excluded.guardian_contact,
+      address = excluded.address,
+      photo_url = COALESCE(excluded.photo_url, photo_url),
+      face_descriptor = COALESCE(excluded.face_descriptor, face_descriptor),
+      updated_at = CURRENT_TIMESTAMP
+  `);
+
   try {
+    // Process attendance records
     for (const r of records) {
-      const existing = db.prepare('SELECT id, updated_at FROM attendance_records WHERE id = ?').get(r.id);
+      const existing = db.prepare('SELECT id FROM attendance_records WHERE id = ?').get(r.id);
       if (existing) {
         updated++;
       } else {
@@ -246,17 +306,15 @@ app.post('/api/sync/push', (req, res) => {
 
       insertAttStmt.run(
         r.id,
-        r.school_id || 'school-rampur-01',
+        r.school_id || 'school-01',
         r.class_id,
         r.date,
-        r.period || 'Morning',
         r.teacher_id || 'teacher-mobile',
         r.total_enrolled || 0,
         r.present_count || (r.present_student_ids?.length || 0),
         r.absent_count || (r.absent_student_ids?.length || 0),
         typeof r.present_student_ids === 'string' ? r.present_student_ids : JSON.stringify(r.present_student_ids || []),
         typeof r.absent_student_ids === 'string' ? r.absent_student_ids : JSON.stringify(r.absent_student_ids || []),
-        typeof r.late_student_ids === 'string' ? r.late_student_ids : JSON.stringify(r.late_student_ids || []),
         r.capture_photo_url || null,
         r.detection_summary ? (typeof r.detection_summary === 'string' ? r.detection_summary : JSON.stringify(r.detection_summary)) : null,
         r.method || 'ai_assisted',
@@ -265,22 +323,33 @@ app.post('/api/sync/push', (req, res) => {
       );
     }
 
-    // Log in audit table
+    // Process updated students
+    for (const s of students) {
+      const descStr = s.face_descriptor ? (typeof s.face_descriptor === 'string' ? s.face_descriptor : JSON.stringify(s.face_descriptor)) : null;
+      upsertStudentStmt.run(
+        s.id, s.class_id, s.roll_no ?? 0, s.first_name, s.last_name,
+        s.gender ?? 'M', s.date_of_birth ?? null, s.guardian_name ?? null, s.guardian_contact ?? null,
+        s.address ?? null, s.photo_url ?? null, descStr
+      );
+      studentsUpdated++;
+    }
+
     db.prepare(`
       INSERT INTO sync_audit_log (id, client_id, action, records_pushed, status, details)
       VALUES (?, ?, 'BATCH_PUSH', ?, 'SUCCESS', ?)
     `).run(
       `audit-${Date.now()}`,
       client_id || 'anonymous-client',
-      records.length,
-      `Inserted: ${inserted}, Updated: ${updated}`
+      records.length + students.length,
+      `Attendance: ${inserted} inserted, ${updated} updated. Students: ${studentsUpdated} updated.`
     );
 
     res.json({
       success: true,
       inserted,
       updated,
-      total_processed: records.length,
+      studentsUpdated,
+      total_processed: records.length + students.length,
       server_timestamp: new Date().toISOString()
     });
   } catch (err) {
@@ -312,7 +381,6 @@ app.get('/api/sync/pull', (req, res) => {
     ...r,
     present_student_ids: r.present_student_ids ? JSON.parse(r.present_student_ids) : [],
     absent_student_ids: r.absent_student_ids ? JSON.parse(r.absent_student_ids) : [],
-    late_student_ids: r.late_student_ids ? JSON.parse(r.late_student_ids) : [],
     detection_summary: r.detection_summary ? JSON.parse(r.detection_summary) : null
   }));
 
@@ -324,12 +392,11 @@ app.get('/api/sync/pull', (req, res) => {
   });
 });
 
-// Analytics Dashboard summary
+// Analytics Dashboard summary (No MDM)
 app.get('/api/analytics/dashboard', (req, res) => {
   const totalStudents = db.prepare('SELECT COUNT(*) as count FROM students WHERE is_active = 1').get().count;
   const totalClasses = db.prepare('SELECT COUNT(*) as count FROM classes').get().count;
 
-  // Latest attendance day stats
   const latestDateRow = db.prepare('SELECT MAX(date) as max_date FROM attendance_records').get();
   const latestDate = latestDateRow?.max_date || '2026-11-19';
 
@@ -342,7 +409,6 @@ app.get('/api/analytics/dashboard', (req, res) => {
     WHERE date = ?
   `).get(latestDate);
 
-  // Past 7 days attendance history
   const recentDays = db.prepare(`
     SELECT
       date,
@@ -391,7 +457,6 @@ app.get('/api/analytics/dashboard', (req, res) => {
     }));
   }
 
-  // Gender ratio of attendance
   const genderStats = db.prepare(`
     SELECT gender, COUNT(*) as count
     FROM students
@@ -413,12 +478,6 @@ app.get('/api/analytics/dashboard', (req, res) => {
     at_risk_students: atRiskStudents,
     gender_stats: genderStats
   });
-});
-
-// Mid-Day Meal Stats & Logs
-app.get('/api/mdm', (req, res) => {
-  const meals = db.prepare('SELECT * FROM mid_day_meals ORDER BY date DESC LIMIT 30').all();
-  res.json(meals);
 });
 
 // Serve static client build if it exists

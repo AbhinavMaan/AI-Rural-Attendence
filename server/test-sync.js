@@ -1,5 +1,7 @@
 import http from 'node:http';
 
+const PORT = process.env.TEST_PORT || 3099;
+
 function post(url, body) {
   return new Promise((resolve, reject) => {
     const data = JSON.stringify(body);
@@ -35,14 +37,13 @@ function get(url) {
 }
 
 async function testSync() {
-  console.log('Testing Offline-to-Central Sync Mechanism...');
+  console.log(`Testing Offline-to-Central Sync Mechanism on port ${PORT}...`);
 
   const offlineRecord = {
-    id: 'att-test-offline-01',
+    id: 'att-test-offline-daily',
     school_id: 'school-rampur-01',
     class_id: 'class-5a',
     date: '2026-11-20',
-    period: 'Morning',
     teacher_id: 'teacher-sunita',
     total_enrolled: 18,
     present_count: 16,
@@ -56,22 +57,33 @@ async function testSync() {
       auto_verified: true
     },
     method: 'ai_assisted',
-    remarks: 'Verified offline via classroom photo and synchronized when network resumed.'
+    remarks: 'Daily attendance verified and synced.'
   };
 
-  // Push batch
-  const pushRes = await post('http://127.0.0.1:3001/api/sync/push', {
+  const offlineStudentUpdate = {
+    id: 'std-5a-01',
+    class_id: 'class-5a',
+    roll_no: 1,
+    first_name: 'Aarav',
+    last_name: 'Patel',
+    gender: 'M',
+    guardian_name: 'Mahesh Patel',
+    guardian_contact: '+91 98261 11001',
+    address: 'Updated Ward 1 Rampur'
+  };
+
+  const pushRes = await post(`http://127.0.0.1:${PORT}/api/sync/push`, {
     client_id: 'test-device-pwa-01',
-    records: [offlineRecord]
+    records: [offlineRecord],
+    students: [offlineStudentUpdate]
   });
 
   console.log('Sync Push Result:', pushRes.data);
-  if (!pushRes.data.success || pushRes.data.inserted !== 1) {
+  if (!pushRes.data.success || (pushRes.data.inserted + pushRes.data.updated) !== 1 || pushRes.data.studentsUpdated !== 1) {
     throw new Error('Sync push failed: unexpected result');
   }
 
-  // Pull delta
-  const pullRes = await get('http://127.0.0.1:3001/api/sync/pull?since=2026-11-20T00:00:00.000Z');
+  const pullRes = await get(`http://127.0.0.1:${PORT}/api/sync/pull?since=2026-11-20T00:00:00.000Z`);
   console.log(`Sync Pull Result: fetched ${pullRes.data.attendance.length} attendance updates.`);
 
   console.log('SYNC PROTOCOL VERIFIED: PASS');
