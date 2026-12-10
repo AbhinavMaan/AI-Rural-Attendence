@@ -1,4 +1,5 @@
 node_modules
+.next
 client/node_modules
 server/node_modules
 client/dist
