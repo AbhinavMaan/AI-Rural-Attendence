@@ -7,7 +7,7 @@
     "dev": "next dev -p 3001",
     "build": "next build",
     "start": "next start",
-    "seed": "node server/src/seed.js"
+    "seed": "node -e \"import('./src/lib/seed.js').then(m => { m.runSeed(); console.log('Database seeded.'); })\""
   },
   "dependencies": {
     "dexie": "^4.0.11",
